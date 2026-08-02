@@ -450,7 +450,9 @@ export async function preloadTtsForTimeline(
 
       case "minimax":
       case "elevenlabs":
-        const promises = timeline.map(async (node) => {
+        // 🌟 内存优化：串行生成，逐条请求并立即释放，避免多段大体积音频同时驻留内存触发手机 OOM。
+        for (let i = 0; i < timeline.length; i++) {
+          const node = timeline[i];
           if (node.type === "tts") {
             node.blob = await fetchTtsBlobProvider(
               node.speakObj,
@@ -460,8 +462,7 @@ export async function preloadTtsForTimeline(
               forceRegen,
             );
           }
-        });
-        await Promise.all(promises);
+        }
         break;
 
       default:
