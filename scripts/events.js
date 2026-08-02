@@ -1363,7 +1363,9 @@ export async function updateSirenRegex(styles) {
     let newRegexes = regexes.filter(
       (r) => !r.script_name.startsWith("Siren-Voice-Auto-"),
     );
-    newRegexes.unshift(...allSirenRegexes);
+    // 🌟 修复：不再强行把 Siren 正则置顶(unshift)，改为追加到末尾，
+    // 只负责导入存在，不抢占用户自定义顺序（避免对其他正则的干扰/崩溃）。
+    newRegexes.push(...allSirenRegexes);
     return newRegexes;
   });
 
