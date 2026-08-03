@@ -10,6 +10,14 @@ const AMBIENCE_STORE_NAME = "AMBIENCE_Cache"; // 👈 [新增] Ambience 专属�
 const ttsHistoryCache = new Map();
 
 /**
+ * 🌟 [修复] 单飞缓存：记录进行中的 getTtsHistory 加载 Promise
+ * 聊天进入时 injectScenePlayButtons 会对全楼并发调用 findExactTtsRecord，
+ * 若每个并发调用都各自发起一次 DB getAll + Blob 物化，就会在毫秒内同时驻留
+ * “消息数 × 历史条数” 份完整音频 → 手机 OOM。单飞让所有并发调用共享同一次加载。
+ */
+const ttsHistoryLoads = new Map();
+
+/**
  * 🌟 [修复] 轻量元数据表：id -> { id, chatId, isFavorite, timestamp }
  * 仅保存排序/筛选所需的字段，绝不携带音频 ArrayBuffer，
  * 让 enforceHistoryLimit 无需 store.getAll() 加载全部大块音频即可完成清理。
@@ -19,6 +27,7 @@ let ttsMetaHydrated = false;
 
 function invalidateTtsCache() {
   ttsHistoryCache.clear();
+  ttsHistoryLoads.clear();
 }
 
 /**
@@ -27,6 +36,7 @@ function invalidateTtsCache() {
 function invalidateTtsCacheForChat(chatId) {
   if (chatId === undefined || chatId === null) return;
   ttsHistoryCache.delete(chatId);
+  ttsHistoryLoads.delete(chatId);
 }
 
 /**
@@ -184,35 +194,56 @@ export async function getTtsHistory(chatId) {
     if (ttsHistoryCache.has(chatId)) {
       return ttsHistoryCache.get(chatId);
     }
-    const db = await openDB();
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, "readonly");
-      const store = transaction.objectStore(STORE_NAME);
-      let request;
-      let usedIndex = true;
-      try {
-        request = store.index("chatId").getAll(IDBKeyRange.only(chatId));
-      } catch {
-        request = store.getAll();
-        usedIndex = false;
-      }
-      request.onsuccess = () => {
-        const raw = request.result;
-        const results = (usedIndex ? raw : raw.filter((r) => r.chatId === chatId))
-          .sort((a, b) => b.timestamp - a.timestamp)
-          .map((r) => {
-            if (r.audioBlob instanceof ArrayBuffer) {
-              r.audioBlob = new Blob([r.audioBlob], {
-                type: r.mimeType || "audio/mpeg",
-              });
-            }
-            return r;
-          });
-        ttsHistoryCache.set(chatId, results);
-        resolve(results);
-      };
-      request.onerror = (e) => reject(e.target.error);
+
+    // 🌟 [修复] 单飞：若同一 chatId 的加载正在进行中，直接复用该 Promise，
+    // 避免全楼并发扫库时每个 findExactTtsRecord 都重复做一次完整 getAll + Blob 物化
+    if (ttsHistoryLoads.has(chatId)) {
+      return ttsHistoryLoads.get(chatId);
+    }
+
+    const loadPromise = new Promise((resolve, reject) => {
+      (async () => {
+        const db = await openDB();
+        const transaction = db.transaction(STORE_NAME, "readonly");
+        const store = transaction.objectStore(STORE_NAME);
+        let request;
+        let usedIndex = true;
+        try {
+          request = store.index("chatId").getAll(IDBKeyRange.only(chatId));
+        } catch {
+          request = store.getAll();
+          usedIndex = false;
+        }
+        request.onsuccess = () => {
+          const raw = request.result;
+          const results = (
+            usedIndex ? raw : raw.filter((r) => r.chatId === chatId)
+          )
+            .sort((a, b) => b.timestamp - a.timestamp)
+            .map((r) => {
+              if (r.audioBlob instanceof ArrayBuffer) {
+                r.audioBlob = new Blob([r.audioBlob], {
+                  type: r.mimeType || "audio/mpeg",
+                });
+              }
+              return r;
+            });
+          ttsHistoryCache.set(chatId, results);
+          ttsHistoryLoads.delete(chatId);
+          resolve(results);
+        };
+        request.onerror = (e) => {
+          ttsHistoryLoads.delete(chatId);
+          reject(e.target.error);
+        };
+      })().catch((e) => {
+        ttsHistoryLoads.delete(chatId);
+        reject(e);
+      });
     });
+
+    ttsHistoryLoads.set(chatId, loadPromise);
+    return loadPromise;
   } catch (err) {
     return [];
   }

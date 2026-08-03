@@ -564,6 +564,9 @@ function buildSfxRegexes(sfxIcon = "fa-solid fa-bolt") {
 }
 
 export function initEvents() {
+  // 🌟 [修复] 版本标记：控制台输入 window.__sirenOomFix 应返回 "Stage2 loaded"
+  window.__sirenOomFix = "Stage2 loaded";
+
   const context = SillyTavern.getContext();
   const eventSource = context.eventSource;
   const event_types = context.event_types;
