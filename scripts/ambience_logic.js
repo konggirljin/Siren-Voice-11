@@ -855,10 +855,6 @@ async function handleSceneButtonClick(btn, mesNode, forceRegen = false) {
         forceRegen,
       );
 
-      btn.sirenTtsBlobs = timeline
-        .filter((n) => n.type === "tts")
-        .map((n) => n.blob);
-
       btn.dataset.state = "ready";
       btn.innerHTML = `<i class="fa-solid fa-play" style="color: #10b981; filter: drop-shadow(0 0 5px #10b981);"></i>`;
 
@@ -1417,6 +1413,11 @@ export function stopScenePlayback(btnNode = null, fadeOutAmbience = false) {
       if (src && src.startsWith("blob:")) URL.revokeObjectURL(src); // 👈 释放内存
     }
     activeSceneState.ambienceAudio = null;
+  }
+
+  if (activeSceneState.timeline) {
+    activeSceneState.timeline.forEach((n) => { n.blob = null; });
+    activeSceneState.timeline = [];
   }
 
   // 彻底清除动画痕迹

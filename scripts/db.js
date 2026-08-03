@@ -3,8 +3,15 @@ import { getSirenSettings } from "./settings.js";
 
 const DB_NAME = "SirenVoiceDB";
 const STORE_NAME = "TTS_History";
-const DB_VERSION = 3; // 👈 [修改] 将版本号改为 2，触发数据库升级
+const DB_VERSION = 4;
 const AMBIENCE_STORE_NAME = "AMBIENCE_Cache"; // 👈 [新增] Ambience 专属存储库名
+
+/** @type {Map<string, Object[]>} cache of getTtsHistory results keyed by chatId */
+const ttsHistoryCache = new Map();
+
+function invalidateTtsCache() {
+  ttsHistoryCache.clear();
+}
 
 /**
  * 初始化并打开数据库
@@ -30,6 +37,11 @@ function openDB() {
         ambienceStore.createIndex("timestamp", "timestamp", {
           unique: false,
         });
+      }
+
+      const ttsStore = event.target.transaction.objectStore(STORE_NAME);
+      if (ttsStore && !ttsStore.indexNames.contains("chatId")) {
+        ttsStore.createIndex("chatId", "chatId", { unique: false });
       }
     };
 
@@ -77,6 +89,7 @@ export async function addTtsRecord(record) {
     if (maxLimit > 0) {
       await enforceHistoryLimit(db, maxLimit);
     }
+    invalidateTtsCache();
   } catch (err) {
     console.error("[Siren Voice] 💾 写入 IndexedDB 失败:", err);
   }
@@ -88,20 +101,26 @@ export async function addTtsRecord(record) {
  */
 export async function getTtsHistory(chatId) {
   try {
+    if (ttsHistoryCache.has(chatId)) {
+      return ttsHistoryCache.get(chatId);
+    }
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, "readonly");
       const store = transaction.objectStore(STORE_NAME);
-      const request = store.getAll();
-
+      let request;
+      let usedIndex = true;
+      try {
+        request = store.index("chatId").getAll(IDBKeyRange.only(chatId));
+      } catch {
+        request = store.getAll();
+        usedIndex = false;
+      }
       request.onsuccess = () => {
-        // 只显示匹配当前 chatId 的记录，并按时间从新到旧排序
-        const results = request.result
-          .filter((r) => r.chatId === chatId)
+        const raw = request.result;
+        const results = (usedIndex ? raw : raw.filter((r) => r.chatId === chatId))
           .sort((a, b) => b.timestamp - a.timestamp)
           .map((r) => {
-            // 🌟 核心修复：在这里统一拦截！
-            // 把数据库里的 ArrayBuffer 重新组装成浏览器可以播放和下载的 Blob
             if (r.audioBlob instanceof ArrayBuffer) {
               r.audioBlob = new Blob([r.audioBlob], {
                 type: r.mimeType || "audio/mpeg",
@@ -109,7 +128,7 @@ export async function getTtsHistory(chatId) {
             }
             return r;
           });
-
+        ttsHistoryCache.set(chatId, results);
         resolve(results);
       };
       request.onerror = (e) => reject(e.target.error);
@@ -156,13 +175,15 @@ async function enforceHistoryLimit(db, maxLimit) {
 export async function deleteTtsRecord(id) {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    const result = await new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, "readwrite");
       const store = transaction.objectStore(STORE_NAME);
       const request = store.delete(id);
       request.onsuccess = () => resolve();
       request.onerror = (e) => reject(e.target.error);
     });
+    invalidateTtsCache();
+    return result;
   } catch (err) {
     console.error("[Siren Voice] 💾 删除记录失败:", err);
   }
@@ -174,7 +195,7 @@ export async function deleteTtsRecord(id) {
 export async function toggleFavoriteTtsRecord(id, isFavorite) {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    const result = await new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, "readwrite");
       const store = transaction.objectStore(STORE_NAME);
       const getReq = store.get(id);
@@ -191,6 +212,8 @@ export async function toggleFavoriteTtsRecord(id, isFavorite) {
       };
       getReq.onerror = (e) => reject(e.target.error);
     });
+    invalidateTtsCache();
+    return result;
   } catch (err) {
     console.error("[Siren Voice] 💾 切换收藏状态失败:", err);
   }
@@ -202,7 +225,7 @@ export async function toggleFavoriteTtsRecord(id, isFavorite) {
 export async function clearTtsHistory() {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    const result = await new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, "readwrite");
       const store = transaction.objectStore(STORE_NAME);
       const request = store.getAll();
@@ -216,6 +239,8 @@ export async function clearTtsHistory() {
       };
       request.onerror = (e) => reject(e.target.error);
     });
+    invalidateTtsCache();
+    return result;
   } catch (err) {
     console.error("[Siren Voice] 💾 清空 IndexedDB 失败:", err);
   }

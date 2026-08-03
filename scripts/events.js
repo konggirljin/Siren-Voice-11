@@ -376,6 +376,7 @@ function initCardObserver() {
     // 🌟 核心修复：同步拦截流式传输闪烁！
     // 遍历变动，只要发现 ST 塞入了新的语音卡片，在浏览器把生肉画到屏幕前，当场清洗！
     let needsSyncClean = false;
+    let scopedRoot = null;
     for (const mutation of mutations) {
       if (mutation.type === "childList") {
         for (const node of mutation.addedNodes) {
@@ -390,6 +391,7 @@ function initCardObserver() {
             }
           }
         }
+        if (!scopedRoot) scopedRoot = mutation.target.closest?.(".mes");
       } else if (mutation.type === "characterData") {
         // 兜底：兼容 ST 直接修改文本节点的情况
         if (
@@ -397,13 +399,14 @@ function initCardObserver() {
         ) {
           needsSyncClean = true;
         }
+        if (!scopedRoot) scopedRoot = mutation.target.parentElement?.closest?.(".mes");
       }
-      if (needsSyncClean) break;
+      if (needsSyncClean && scopedRoot) break;
     }
 
     // 在微任务阶段立刻打断施法，同步清洗，彻底消除 100ms 的视觉差
     if (needsSyncClean) {
-      bindInlineSpeakCards(document);
+      bindInlineSpeakCards(scopedRoot || document);
     }
 
     // --- 下面保持你原有的逻辑完全不变 ---
