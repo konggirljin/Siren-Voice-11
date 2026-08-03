@@ -14,6 +14,34 @@ const buses = {
 // 缓存 Audio 源，防止重复接入报错
 const sourceCache = new WeakMap();
 
+// 🌟 [修复] 记录每个 Audio 元素接入混音台时创建的所有节点
+// 用于播放结束后统一 disconnect，杜绝 FX 节点常驻导致的无限内存泄漏
+const routeRegistry = new WeakMap();
+
+/**
+ * 🌟 [修复] 卸载指定 Audio 元素接入混音台的整条节点链
+ * 在播放结束/停止时必须调用，否则 fxOut 及特效节点会永久挂死在总线上
+ */
+export function teardownAudioRoute(audioElement) {
+  if (!audioElement) return;
+  const entry = routeRegistry.get(audioElement);
+  if (!entry) return;
+
+  try {
+    if (entry.source) entry.source.disconnect();
+  } catch (e) {}
+
+  if (Array.isArray(entry.nodes)) {
+    for (const node of entry.nodes) {
+      try {
+        node.disconnect();
+      } catch (e) {}
+    }
+  }
+
+  routeRegistry.delete(audioElement);
+}
+
 /**
  * 1. 初始化全局音频引擎与混音台结构
  */
@@ -96,6 +124,9 @@ export function routeAudioToMixer(
   // 我们创建一个 fxOut 节点，用来收集处理后的声音
   const fxOut = ctx.createGain();
 
+  // 🌟 [修复] 收集本次接入创建的全部节点，用于播放结束后统一 disconnect
+  const createdNodes = [fxOut];
+
   if (tagType === "phone" && fxConfig?.telephone?.enabled) {
     const bw = fxConfig.telephone.bandwidth; // 0-100
     const dist = fxConfig.telephone.distortion; // 0-100
@@ -118,6 +149,8 @@ export function routeAudioToMixer(
     const waveShaper = ctx.createWaveShaper();
     waveShaper.curve = makeDistortionCurve(dist * 1.5); // 放大失真系数
     waveShaper.oversample = "4x";
+
+    createdNodes.push(hpf, lpf, waveShaper);
 
     // 连线: Source -> HPF -> LPF -> WaveShaper -> FxOut
     source.connect(hpf);
@@ -145,6 +178,8 @@ export function routeAudioToMixer(
       const reverbGain = ctx.createGain();
       reverbGain.gain.value = (revVal / 100) * 0.8; // 控制混响湿声音量
 
+      createdNodes.push(convolver, reverbGain);
+
       source.connect(convolver);
       convolver.connect(reverbGain);
       reverbGain.connect(fxOut);
@@ -158,6 +193,8 @@ export function routeAudioToMixer(
       const delayGain = ctx.createGain();
       delayGain.gain.value = (echoVal / 100) * 0.5; // 控制回声音量
 
+      createdNodes.push(delay, delayGain);
+
       source.connect(delay);
       delay.connect(delayGain);
       delayGain.connect(fxOut);
@@ -166,6 +203,10 @@ export function routeAudioToMixer(
     // 无特效，直接穿透
     source.connect(fxOut);
   }
+
+  // 🌟 [修复] 将本次创建的全部节点登记到路由表
+  // 这样 teardownAudioRoute 才能在播放结束后彻底释放它们
+  routeRegistry.set(audioElement, { source, nodes: createdNodes });
 
   // ==========================================
   // 🌟 空间化路由 (Spatial Routing)
@@ -198,6 +239,7 @@ export function routeAudioToMixer(
     else if (effectiveDir === "far_right") panValue = 1.0;
 
     panner.pan.value = panValue;
+    createdNodes.push(panner);
     fxOut.connect(panner);
     panner.connect(targetBus);
     return;
@@ -228,6 +270,7 @@ export function routeAudioToMixer(
     panner.positionY.value = targetPos[1];
     panner.positionZ.value = targetPos[2];
 
+    createdNodes.push(panner);
     fxOut.connect(panner);
     panner.connect(targetBus);
     return;
@@ -258,8 +301,17 @@ function makeDistortionCurve(amount) {
 /**
  * 纯数学生成“脉冲响应” (用于心声的空旷混响)
  * 算法原理：生成一段白噪音，并乘以指数衰减曲线，模拟声音在墙壁间的无数次回弹衰减。
+ * 🌟 [修复] 同一 (duration, decay) 参数只生成一次并复用，
+ * 避免每次 <inner> 播放都重新分配 ~1.4MB 的 AudioBuffer 造成内存膨胀。
  */
+const impulseResponseCache = new Map();
+
 function createImpulseResponse(ctx, duration, decay) {
+  const key = `${duration}|${decay}`;
+  if (impulseResponseCache.has(key)) {
+    return impulseResponseCache.get(key);
+  }
+
   const length = ctx.sampleRate * duration;
   const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
   const left = impulse.getChannelData(0);
@@ -272,5 +324,7 @@ function createImpulseResponse(ctx, duration, decay) {
     left[i] = (Math.random() * 2 - 1) * multiplier;
     right[i] = (Math.random() * 2 - 1) * multiplier;
   }
+
+  impulseResponseCache.set(key, impulse);
   return impulse;
 }

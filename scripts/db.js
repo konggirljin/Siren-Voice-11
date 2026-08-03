@@ -9,8 +9,68 @@ const AMBIENCE_STORE_NAME = "AMBIENCE_Cache"; // 👈 [新增] Ambience 专属�
 /** @type {Map<string, Object[]>} cache of getTtsHistory results keyed by chatId */
 const ttsHistoryCache = new Map();
 
+/**
+ * 🌟 [修复] 轻量元数据表：id -> { id, chatId, isFavorite, timestamp }
+ * 仅保存排序/筛选所需的字段，绝不携带音频 ArrayBuffer，
+ * 让 enforceHistoryLimit 无需 store.getAll() 加载全部大块音频即可完成清理。
+ */
+const ttsMeta = new Map();
+let ttsMetaHydrated = false;
+
 function invalidateTtsCache() {
   ttsHistoryCache.clear();
+}
+
+/**
+ * 🌟 [修复] 只清空单个聊天窗口的缓存，避免全量失效导致的下一次查询重新加载整条历史
+ */
+function invalidateTtsCacheForChat(chatId) {
+  if (chatId === undefined || chatId === null) return;
+  ttsHistoryCache.delete(chatId);
+}
+
+/**
+ * 🌟 [修复] 一次性用游标遍历 DB，只抽取轻量元数据（丢弃音频 ArrayBuffer）
+ * 之后的所有写入都会增量维护 ttsMeta，绝不再全量加载音频
+ */
+async function ensureTtsMetaHydrated() {
+  if (ttsMetaHydrated) return;
+  try {
+    const db = await openDB();
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE_NAME, "readonly");
+      const store = transaction.objectStore(STORE_NAME);
+      const request = store.openCursor();
+      request.onsuccess = (event) => {
+        const cursor = event.target.result;
+        if (cursor) {
+          const r = cursor.value;
+          if (r && r.id) {
+            ttsMeta.set(r.id, {
+              id: r.id,
+              chatId: r.chatId || "default",
+              isFavorite: !!r.isFavorite,
+              timestamp: r.timestamp || 0,
+            });
+          }
+          cursor.continue();
+        } else {
+          ttsMetaHydrated = true;
+          resolve();
+        }
+      };
+      request.onerror = (e) => reject(e.target.error);
+    });
+  } catch (err) {
+    console.error("[Siren Voice] 💾 初始化 TTS 元数据失败:", err);
+    // 元数据失败只影响自动清理，不应阻断主流程
+    ttsMetaHydrated = true;
+  }
+}
+
+/** 🌟 [修复] 供聊天切换时释放跨聊天累积的内存缓存 */
+export function clearTtsCache() {
+  invalidateTtsCache();
 }
 
 /**
@@ -86,10 +146,30 @@ export async function addTtsRecord(record) {
       addReq.onerror = (e) => reject(e.target.error);
     });
 
+    // 🌟 [修复] 增量维护轻量元数据，不再依赖全量遍历
+    ttsMeta.set(newRecord.id, {
+      id: newRecord.id,
+      chatId: newRecord.chatId || "default",
+      isFavorite: false,
+      timestamp: newRecord.timestamp,
+    });
+
     if (maxLimit > 0) {
       await enforceHistoryLimit(db, maxLimit);
     }
-    invalidateTtsCache();
+
+    // 🌟 [修复] 只更新当前聊天的缓存（前插），避免整个缓存失效导致下一次查询重新加载全部记录
+    const chatCache = ttsHistoryCache.get(newRecord.chatId || "default");
+    if (chatCache) {
+      const blobForCache =
+        bufferToStore instanceof ArrayBuffer
+          ? new Blob([bufferToStore], { type: mimeType })
+          : bufferToStore;
+      chatCache.unshift({ ...newRecord, audioBlob: blobForCache });
+      if (chatCache.length > Math.max(maxLimit * 2, 40)) {
+        chatCache.length = Math.max(maxLimit * 2, 40);
+      }
+    }
   } catch (err) {
     console.error("[Siren Voice] 💾 写入 IndexedDB 失败:", err);
   }
@@ -140,33 +220,31 @@ export async function getTtsHistory(chatId) {
 
 /**
  * 维持数据库数量不超过设定限制（🚨 核心修改：忽略收藏项）
+ * 🌟 [修复] 使用轻量元数据表筛选，不再 store.getAll() 加载所有音频 ArrayBuffer
  */
 async function enforceHistoryLimit(db, maxLimit) {
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, "readwrite");
-    const store = transaction.objectStore(STORE_NAME);
+  await ensureTtsMetaHydrated();
 
-    // 获取所有记录来过滤
-    const request = store.getAll();
+  const unFavRecords = Array.from(ttsMeta.values())
+    .filter((r) => !r.isFavorite)
+    .sort((a, b) => a.timestamp - b.timestamp);
 
-    request.onsuccess = () => {
-      const records = request.result;
-      // 👇 过滤出【未收藏】的记录，并按时间从小到大（最旧在前）排序
-      const unFavRecords = records
-        .filter((r) => !r.isFavorite)
-        .sort((a, b) => a.timestamp - b.timestamp);
-
-      // 如果未收藏的记录超过了限制
-      if (unFavRecords.length > maxLimit) {
-        const deleteCount = unFavRecords.length - maxLimit;
-        for (let i = 0; i < deleteCount; i++) {
-          store.delete(unFavRecords[i].id);
-        }
+  // 如果未收藏的记录超过了限制
+  if (unFavRecords.length > maxLimit) {
+    const deleteCount = unFavRecords.length - maxLimit;
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE_NAME, "readwrite");
+      const store = transaction.objectStore(STORE_NAME);
+      for (let i = 0; i < deleteCount; i++) {
+        const meta = unFavRecords[i];
+        store.delete(meta.id);
+        ttsMeta.delete(meta.id);
+        invalidateTtsCacheForChat(meta.chatId);
       }
-      resolve();
-    };
-    request.onerror = (e) => reject(e.target.error);
-  });
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = (e) => reject(e.target.error);
+    });
+  }
 }
 
 /**
@@ -182,7 +260,18 @@ export async function deleteTtsRecord(id) {
       request.onsuccess = () => resolve();
       request.onerror = (e) => reject(e.target.error);
     });
-    invalidateTtsCache();
+    // 🌟 [修复] 定向移除，而不是清空全部缓存
+    const meta = ttsMeta.get(id);
+    ttsMeta.delete(id);
+    for (const [chatId, list] of ttsHistoryCache) {
+      const idx = list.findIndex((r) => r.id === id);
+      if (idx !== -1) {
+        list.splice(idx, 1);
+        if (list.length === 0) ttsHistoryCache.delete(chatId);
+        break;
+      }
+    }
+    if (meta) invalidateTtsCacheForChat(meta.chatId);
     return result;
   } catch (err) {
     console.error("[Siren Voice] 💾 删除记录失败:", err);
@@ -212,7 +301,13 @@ export async function toggleFavoriteTtsRecord(id, isFavorite) {
       };
       getReq.onerror = (e) => reject(e.target.error);
     });
-    invalidateTtsCache();
+    // 🌟 [修复] 同步更新元数据表 + 各聊天缓存里的收藏状态，避免缓存失效重载
+    const meta = ttsMeta.get(id);
+    if (meta) meta.isFavorite = isFavorite;
+    for (const list of ttsHistoryCache.values()) {
+      const hit = list.find((r) => r.id === id);
+      if (hit) hit.isFavorite = isFavorite;
+    }
     return result;
   } catch (err) {
     console.error("[Siren Voice] 💾 切换收藏状态失败:", err);
@@ -225,21 +320,34 @@ export async function toggleFavoriteTtsRecord(id, isFavorite) {
 export async function clearTtsHistory() {
   try {
     const db = await openDB();
+    await ensureTtsMetaHydrated();
+
+    const toDelete = Array.from(ttsMeta.values()).filter((r) => !r.isFavorite);
+    const affectedChats = new Set(toDelete.map((r) => r.chatId));
+
     const result = await new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, "readwrite");
       const store = transaction.objectStore(STORE_NAME);
-      const request = store.getAll();
-
-      request.onsuccess = () => {
-        const records = request.result;
-        records.forEach((r) => {
-          if (!r.isFavorite) store.delete(r.id);
-        });
-        resolve();
-      };
-      request.onerror = (e) => reject(e.target.error);
+      for (const meta of toDelete) {
+        store.delete(meta.id);
+        ttsMeta.delete(meta.id);
+      }
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = (e) => reject(e.target.error);
     });
-    invalidateTtsCache();
+
+    // 🌟 [修复] 只清理受影响聊天的缓存，收藏项保留在缓存中
+    for (const chatId of affectedChats) {
+      const list = ttsHistoryCache.get(chatId);
+      if (list) {
+        const kept = list.filter((r) => r.isFavorite);
+        if (kept.length === 0) {
+          ttsHistoryCache.delete(chatId);
+        } else {
+          ttsHistoryCache.set(chatId, kept);
+        }
+      }
+    }
     return result;
   } catch (err) {
     console.error("[Siren Voice] 💾 清空 IndexedDB 失败:", err);

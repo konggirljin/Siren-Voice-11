@@ -11,7 +11,11 @@ import {
   getAmbienceRecord,
   saveAmbienceRecord,
 } from "./db.js";
-import { initAudioEngine, routeAudioToMixer } from "./audio_engine.js";
+import {
+  initAudioEngine,
+  routeAudioToMixer,
+  teardownAudioRoute,
+} from "./audio_engine.js";
 
 // ====== 新增：CSSOM 隐形渲染引擎 ======
 let stealthCssRule = null;
@@ -1381,6 +1385,8 @@ export function stopScenePlayback(btnNode = null, fadeOutAmbience = false) {
     if (typeof activeSceneState.ttsAudio._resolve === "function") {
       activeSceneState.ttsAudio._resolve();
     }
+    // 🌟 [修复] 卸载混音台节点链
+    teardownAudioRoute(activeSceneState.ttsAudio);
     activeSceneState.ttsAudio = null;
   }
 
@@ -1393,6 +1399,8 @@ export function stopScenePlayback(btnNode = null, fadeOutAmbience = false) {
       }
       const src = audio.src;
       if (src && src.startsWith("blob:")) URL.revokeObjectURL(src);
+      // 🌟 [修复] 卸载混音台节点链
+      teardownAudioRoute(audio);
     });
     activeSceneState.activeSfxPool.clear(); // 彻底清空池子
   }
@@ -1405,12 +1413,16 @@ export function stopScenePlayback(btnNode = null, fadeOutAmbience = false) {
         const src = oldAmbience.src; // 👈 暂存 URL
         oldAmbience.removeAttribute("src");
         if (src && src.startsWith("blob:")) URL.revokeObjectURL(src); // 👈 释放内存
+        // 🌟 [修复] 卸载混音台节点链
+        teardownAudioRoute(oldAmbience);
       });
     } else {
       activeSceneState.ambienceAudio.pause();
       const src = activeSceneState.ambienceAudio.src; // 👈 暂存 URL
       activeSceneState.ambienceAudio.removeAttribute("src");
       if (src && src.startsWith("blob:")) URL.revokeObjectURL(src); // 👈 释放内存
+      // 🌟 [修复] 卸载混音台节点链
+      teardownAudioRoute(activeSceneState.ambienceAudio);
     }
     activeSceneState.ambienceAudio = null;
   }
@@ -1515,6 +1527,8 @@ function playSceneTtsSync(blob, speakObj = null) {
 
     audio._resolve = () => {
       URL.revokeObjectURL(url);
+      // 🌟 [修复] 卸载混音台节点链
+      teardownAudioRoute(audio);
       resolve();
     };
 
@@ -1653,6 +1667,8 @@ export async function playSceneAmbience(
     const src = oldAmbience.src;
     oldAmbience.removeAttribute("src");
     if (src && src.startsWith("blob:")) URL.revokeObjectURL(src);
+    // 🌟 [修复] 卸载旧背景音的混音台节点链
+    teardownAudioRoute(oldAmbience);
 
     // 2. 插入一段 0.5 秒的死寂间隙，营造真正的“黑屏转场”感
     if (floorId) {
@@ -1844,6 +1860,8 @@ export async function playSceneSfx(
       activeSceneState.activeSfxPool.delete(newSfx);
       const src = newSfx.src;
       if (src && src.startsWith("blob:")) URL.revokeObjectURL(src);
+      // 🌟 [修复] 卸载混音台节点链
+      teardownAudioRoute(newSfx);
     };
 
     await newSfx.play();
@@ -1852,6 +1870,8 @@ export async function playSceneSfx(
     console.error("[Siren Voice] ❌ SFX 播放失败", e);
     // 如果播放被拦截或出错，也要确保把它从池子里清理掉，防止占坑
     activeSceneState.activeSfxPool.delete(newSfx);
+    // 🌟 [修复] 播放失败同样要卸载混音台节点链
+    teardownAudioRoute(newSfx);
     return "error";
   }
 }
@@ -1936,6 +1956,8 @@ function playSceneSfxSync(sfxName, floorId = null, dir = "center") {
 
     audio._resolve = () => {
       if (finalSrc.startsWith("blob:")) URL.revokeObjectURL(finalSrc);
+      // 🌟 [修复] 卸载混音台节点链
+      teardownAudioRoute(audio);
       resolve();
     };
 

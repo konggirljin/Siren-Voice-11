@@ -16,7 +16,7 @@ import {
   enqueueTTSBlob,
   dispatchTtsGeneration,
 } from "./tts_logic.js";
-import { findExactTtsRecord } from "./db.js";
+import { findExactTtsRecord, clearTtsCache } from "./db.js";
 import {
   injectScenePlayButtons,
   scanAndRefreshAllScenes,
@@ -633,6 +633,9 @@ export function initEvents() {
     // 检查 payload 是否不为空且不为 undefined (代表发生实质性的聊天切换)
     if (payload !== undefined && payload !== null && payload !== "") {
       console.log("[Siren Voice] 📖 检测到聊天切换，准备全量同步世界书...");
+
+      // 🌟 [修复] 释放上一个聊天窗口缓存的所有 TTS 音频 Blob，防止跨聊天累积内存
+      clearTtsCache();
 
       const settings = getSirenSettings();
       if (settings) {

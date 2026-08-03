@@ -17,6 +17,7 @@ import {
   setBusVolume,
   routeAudioToMixer,
   initAudioEngine,
+  teardownAudioRoute,
 } from "./audio_engine.js";
 
 document.addEventListener("sirenVolumeChanged", (e) => {
@@ -238,6 +239,8 @@ export function stopCurrentTTS() {
  */
 function cleanupCurrentTTS() {
   if (currentTtsAudio) {
+    // 🌟 [修复] 卸载混音台节点链，释放 FX 节点占用的内存
+    teardownAudioRoute(currentTtsAudio);
     currentTtsAudio.onended = null;
     currentTtsAudio.onerror = null;
     currentTtsAudio = null;
